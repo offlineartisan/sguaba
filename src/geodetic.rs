@@ -44,6 +44,10 @@ const ECCENTRICITY_SQ: f64 = 2.0 * FLATTENING - FLATTENING * FLATTENING;
 const L: f64 = (SEMI_MAJOR_AXIS * SEMI_MAJOR_AXIS) * (ECCENTRICITY_SQ * ECCENTRICITY_SQ);
 #[doc(alias = "a^2")]
 const SEMI_MAJOR_AXIS_SQ: f64 = SEMI_MAJOR_AXIS * SEMI_MAJOR_AXIS;
+#[doc(alias = "b^2")]
+const SEMI_MINOR_AXIS_SQ: f64 = SEMI_MINOR_AXIS * SEMI_MINOR_AXIS;
+#[doc(alias = "ab")]
+const SEMI_MAJOR_MINOR_PROD: f64 = SEMI_MAJOR_AXIS * SEMI_MINOR_AXIS;
 #[doc(alias = "1 - e^2")]
 const SQUARED_AXIS_RATIO: f64 = 1. - ECCENTRICITY_SQ;
 
@@ -240,18 +244,29 @@ impl Coordinate<Ecef> {
     /// <https://en.wikipedia.org/wiki/Geographic_coordinate_conversion#From_geodetic_to_ECEF_coordinates>
     #[must_use]
     pub fn from_wgs84(wgs84: &Wgs84) -> Self {
-        // https://en.wikipedia.org/wiki/Geographic_coordinate_conversion#From_geodetic_to_ECEF_coordinates
         let height_h = wgs84.altitude.get::<meter>();
-        let lon_lambda = wgs84.longitude.get::<radian>();
-        let lat_phi = wgs84.latitude.get::<radian>();
+        let (sin_lambda, cos_lambda) = FloatMath::sin_cos(wgs84.longitude.get::<radian>());
+        let (sin_phi, cos_phi) = FloatMath::sin_cos(wgs84.latitude.get::<radian>());
+        Self::from_wgs84_with_trig(sin_phi, cos_phi, sin_lambda, cos_lambda, height_h)
+    }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_wgs84_with_trig(
+        sin_phi: f64,
+        cos_phi: f64,
+        sin_lambda: f64,
+        cos_lambda: f64,
+        height_h: f64,
+    ) -> Self {
         // https://en.wikipedia.org/wiki/Earth_radius#Prime_vertical
-        let cot_2_phi = 1. / lat_phi.tan().powi(2);
-        let n_phi = SEMI_MAJOR_AXIS / (1. - ECCENTRICITY_SQ / (1. + cot_2_phi)).sqrt();
+        // 1 / (1 + cot^2(phi)) == sin^2(phi), avoiding tan(phi) and extra divisions.
+        let n_phi = SEMI_MAJOR_AXIS / FloatMath::sqrt(1.0 - ECCENTRICITY_SQ * (sin_phi * sin_phi));
+        let n_plus_h_cos_phi = (n_phi + height_h) * cos_phi;
 
-        let x = (n_phi + height_h) * lat_phi.cos() * lon_lambda.cos();
-        let y = (n_phi + height_h) * lat_phi.cos() * lon_lambda.sin();
-        let z = ((1. - ECCENTRICITY_SQ) * n_phi + height_h) * lat_phi.sin();
+        let x = n_plus_h_cos_phi * cos_lambda;
+        let y = n_plus_h_cos_phi * sin_lambda;
+        let z = (SQUARED_AXIS_RATIO * n_phi + height_h) * sin_phi;
 
         Self::from_nalgebra_point(Point3::new(x, y, z))
     }
@@ -342,27 +357,31 @@ impl Coordinate<Ecef> {
         // paper specifically calls out convergence problems within 50km of earth center.
         let a = SEMI_MAJOR_AXIS;
         let b = SEMI_MINOR_AXIS;
-        let a2 = FloatMath::powi(a, 2);
-        let b2 = FloatMath::powi(b, 2);
-        let ab = a * b;
-        let z2 = FloatMath::powi(self.point.z, 2);
-        let x2y2 = FloatMath::powi(self.point.x, 2) + FloatMath::powi(self.point.y, 2);
+        let a2 = SEMI_MAJOR_AXIS_SQ;
+        let b2 = SEMI_MINOR_AXIS_SQ;
+        let ab = SEMI_MAJOR_MINOR_PROD;
+        let z2 = self.point.z * self.point.z;
+        let x2y2 = self.point.x * self.point.x + self.point.y * self.point.y;
         let r2 = x2y2;
         let r = FloatMath::sqrt(x2y2);
         let bigr2 = x2y2 + z2;
 
-        let k0 = ((FloatMath::sqrt(a2 * z2 + b2 * r2) - ab) * bigr2) / (a2 * z2 + b2 * r2);
+        let a2z2 = a2 * z2;
+        let b2r2 = b2 * r2;
+        let denom0 = a2z2 + b2r2;
+        let k0 = ((FloatMath::sqrt(denom0) - ab) * bigr2) / denom0;
         let mut k = k0;
 
         for _ in 0..GEODETIC_ITER_LIMIT {
             let p = a + b * k;
             let q = b + a * k;
 
-            let p2 = FloatMath::powi(p, 2);
-            let q2 = FloatMath::powi(q, 2);
+            let p2 = p * p;
+            let q2 = q * q;
+            let p2_minus_r2 = p2 - r2;
 
-            let f_k_value = p2 * q2 - r2 * q2 - z2 * p2;
-            let f_k_derivative = 2. * (b * p * q2 + a * p2 * q - a * r2 * q - b * z2 * p);
+            let f_k_value = p2_minus_r2 * q2 - z2 * p2;
+            let f_k_derivative = 2. * (b * p * (q2 - z2) + a * q * p2_minus_r2);
 
             // NOTE(jon): dk here is the delta to the angle of the tangent _of the earth's
             // surface_, so it will get very small very quickly.
@@ -379,9 +398,7 @@ impl Coordinate<Ecef> {
         let p = a + b * k;
         let q = b + a * k;
         let lat = FloatMath::atan((a * p * self.point.z) / (b * q * r));
-        let altitude = k * FloatMath::sqrt(
-            (b2 * r2 / FloatMath::powi(p, 2)) + (a2 * z2 / FloatMath::powi(q, 2)),
-        );
+        let altitude = k * FloatMath::sqrt((b2r2 / (p * p)) + (a2z2 / (q * q)));
 
         let wgs84 = Wgs84::builder()
             .latitude(Angle::new::<radian>(lat))
@@ -435,8 +452,8 @@ impl Coordinate<Ecef> {
         let y = self.point.y;
         let z = self.point.z;
 
-        let m = FloatMath::powi(x, 2) + FloatMath::powi(y, 2);
-        let n = FloatMath::powi(z, 2);
+        let m = x * x + y * y;
+        let n = z * z;
         let w = FloatMath::sqrt(m);
 
         let n_c = SQUARED_AXIS_RATIO * n;
@@ -444,7 +461,7 @@ impl Coordinate<Ecef> {
         let q = 27.0 * m * n_c * L;
 
         // Step 2
-        let p3 = FloatMath::powi(p, 3);
+        let p3 = p * p * p;
         let p3q = p3 + q;
 
         let t = if p3q >= 0.0 {
@@ -455,17 +472,19 @@ impl Coordinate<Ecef> {
             // what is near the astroid.
             let p3q_root = FloatMath::sqrt(p3q);
             let q_root = FloatMath::sqrt(q);
+            let sum_root = p3q_root + q_root;
+            let diff_root = p3q_root - q_root;
 
-            p + FloatMath::cbrt(FloatMath::powi(p3q_root + q_root, 2))
-                + FloatMath::cbrt(FloatMath::powi(p3q_root - q_root, 2))
+            p + FloatMath::cbrt(sum_root * sum_root) + FloatMath::cbrt(diff_root * diff_root)
         } else {
             let qp3_root = FloatMath::sqrt(-q / p3);
             -p * (qp3_root / FloatMath::cos(FloatMath::acos(qp3_root) / 3.0))
         };
 
         // Step 3
-        let u_m = FloatMath::sqrt(36.0 * m * L + FloatMath::powi(t, 2));
-        let u_n_c = FloatMath::sqrt(36.0 * n_c * L + FloatMath::powi(t, 2));
+        let t2 = t * t;
+        let u_m = FloatMath::sqrt(36.0 * m * L + t2);
+        let u_n_c = FloatMath::sqrt(36.0 * n_c * L + t2);
         let v = u_m + u_n_c;
         let w_small = 2.0 * t + 6.0 * L + v;
 
@@ -479,7 +498,7 @@ impl Coordinate<Ecef> {
         let k = (2.0 * (t + u_n_c))
             / (w_small + FloatMath::sqrt(6.0 * L * (w_small + v + 6.0 * (m + n_c))));
         let i = k * w;
-        let s = FloatMath::sqrt(FloatMath::powi(i, 2) + n);
+        let s = FloatMath::sqrt(i * i + n);
 
         // Step 4 & 5
         let lambda =

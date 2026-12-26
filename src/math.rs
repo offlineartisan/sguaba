@@ -160,15 +160,20 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_ned_at`].
+    #[cfg(test)]
     unsafe fn ecef_to_ned_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
-        let phi = latitude.into().get::<radian>();
-        let lambda = longitude.into().get::<radian>();
+        let (sin_phi, cos_phi) = FloatMath::sin_cos(latitude.into().get::<radian>());
+        let (sin_lambda, cos_lambda) = FloatMath::sin_cos(longitude.into().get::<radian>());
+        unsafe { Self::ecef_to_ned_from_trig(sin_phi, cos_phi, sin_lambda, cos_lambda) }
+    }
 
-        let sin_phi = FloatMath::sin(phi);
-        let cos_phi = FloatMath::cos(phi);
-        let sin_lambda = FloatMath::sin(lambda);
-        let cos_lambda = FloatMath::cos(lambda);
-
+    #[inline]
+    unsafe fn ecef_to_ned_from_trig(
+        sin_phi: f64,
+        cos_phi: f64,
+        sin_lambda: f64,
+        cos_lambda: f64,
+    ) -> Self {
         // Equation 3 has column E, N, U
         // With N, E, D = N, E, -U
         // this yields
@@ -217,15 +222,20 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_enu_at`].
+    #[cfg(test)]
     unsafe fn ecef_to_enu_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
-        let phi = latitude.into().get::<radian>();
-        let lambda = longitude.into().get::<radian>();
+        let (sin_phi, cos_phi) = FloatMath::sin_cos(latitude.into().get::<radian>());
+        let (sin_lambda, cos_lambda) = FloatMath::sin_cos(longitude.into().get::<radian>());
+        unsafe { Self::ecef_to_enu_from_trig(sin_phi, cos_phi, sin_lambda, cos_lambda) }
+    }
 
-        let sin_phi = FloatMath::sin(phi);
-        let cos_phi = FloatMath::cos(phi);
-        let sin_lambda = FloatMath::sin(lambda);
-        let cos_lambda = FloatMath::cos(lambda);
-
+    #[inline]
+    unsafe fn ecef_to_enu_from_trig(
+        sin_phi: f64,
+        cos_phi: f64,
+        sin_lambda: f64,
+        cos_lambda: f64,
+    ) -> Self {
         // Standard ENU transformation matrix from ECEF coordinates
         // East, North, Up = E, N, U (no column swapping or negation like NED)
         let matrix = Matrix3::new(
@@ -1038,11 +1048,20 @@ where
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
     pub unsafe fn ecef_to_ned_at(position: &Wgs84) -> Self {
-        let ecef = Coordinate::<Ecef>::from_wgs84(position);
+        let (sin_phi, cos_phi) = FloatMath::sin_cos(position.latitude.get::<radian>());
+        let (sin_lambda, cos_lambda) = FloatMath::sin_cos(position.longitude.get::<radian>());
+        let ecef = Coordinate::<Ecef>::from_wgs84_with_trig(
+            sin_phi,
+            cos_phi,
+            sin_lambda,
+            cos_lambda,
+            position.altitude().get::<uom::si::length::meter>(),
+        );
         let translation = Vector::from(ecef);
 
         // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_ned_at(position.latitude, position.longitude) };
+        let rotation =
+            unsafe { Rotation::ecef_to_ned_from_trig(sin_phi, cos_phi, sin_lambda, cos_lambda) };
 
         // SAFETY: this is indeed a correct transform from ECEF to an NED at `position`.
         unsafe { Self::new(translation, rotation) }
@@ -1070,11 +1089,20 @@ where
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
     pub unsafe fn ecef_to_enu_at(position: &Wgs84) -> Self {
-        let ecef = Coordinate::<Ecef>::from_wgs84(position);
+        let (sin_phi, cos_phi) = FloatMath::sin_cos(position.latitude.get::<radian>());
+        let (sin_lambda, cos_lambda) = FloatMath::sin_cos(position.longitude.get::<radian>());
+        let ecef = Coordinate::<Ecef>::from_wgs84_with_trig(
+            sin_phi,
+            cos_phi,
+            sin_lambda,
+            cos_lambda,
+            position.altitude().get::<uom::si::length::meter>(),
+        );
         let translation = Vector::from(ecef);
 
         // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_enu_at(position.latitude, position.longitude) };
+        let rotation =
+            unsafe { Rotation::ecef_to_enu_from_trig(sin_phi, cos_phi, sin_lambda, cos_lambda) };
 
         // SAFETY: this is indeed a correct transform from ECEF to an ENU at `position`.
         unsafe { Self::new(translation, rotation) }
